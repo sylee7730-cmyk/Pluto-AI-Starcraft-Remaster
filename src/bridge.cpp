@@ -45,7 +45,7 @@ TeamStatsMode team_stats=TeamStatsMode::off;  // Allied play: Pluto's statistics
 // Win-graph diagnostics: how often Pluto handed shapes to the bridge in this match.
 unsigned graph_frames=0,graph_shapes=0;
 // Shown in bridge.log ("version") and at the start of every match, so it is clear which build runs.
-constexpr char bridge_version[]="v23";
+constexpr char bridge_version[]="v24";
 bool pluto_noresign=false;        // The loaded pluto.dll carries the no-resign patch (never sends gg/leave).
 bool pluto_resign_env_off=false;  // v2.0 and later: BWRL_RESIGN_THRESHOLD=off, so Pluto never sends gg/leave.
 // Manual control: a hotkey toggles whether Pluto's commands reach the game. Pluto controls the
@@ -189,15 +189,15 @@ void run_bot(bool first) {
     pause_seen=presses;
     std::fprintf(log_file,"{\"stage\":\"manual_pause\",\"on\":%s,\"frame\":%d}\n",manual_pause?"true":"false",d.frameCount);
     const std::string key=pause_key_name();
-    if(manual_pause)print_local({u8"플루토 일시정지: 지금부터 직접 조종할 수 있습니다.",key+u8" 키로 다시 플루토에게 맡깁니다."});
+    if(manual_pause)print_local({u8"플루토 일시정지: 직접 조종하세요. "+key+u8" 키로 다시 맡깁니다."});
     else print_local({u8"플루토 재개: 다시 플루토가 조종합니다."});
   }
   if(!latency_reported && latency_info.valid) {
     latency_reported=true;
     std::fprintf(log_file,"{\"stage\":\"latency\",\"turn_rate\":%u,\"user_delay\":%u,\"latency_frames\":%d,\"frame\":%d}\n",
       latency_info.turn_rate,latency_info.user_delay,latency_info.frames,d.frameCount);
-    print_local({u8"현재 방 설정: 턴 레이트 "+std::to_string(latency_info.turn_rate)+u8", 지연 설정값 "+std::to_string(latency_info.user_delay)+
-      u8" → 추정 지연 "+std::to_string(latency_info.frames)+u8"프레임 (플루토 학습 기준 4프레임, 플루토가 실제로 잰 값은 따로 경고로 알려줍니다)"});
+    print_local({u8"방 설정: 턴 레이트 "+std::to_string(latency_info.turn_rate)+u8", 지연 "+std::to_string(latency_info.user_delay)+
+      u8" (추정 "+std::to_string(latency_info.frames)+u8"프레임, 학습 기준 4프레임)"});
   }
   legacy->hold_commands=manual_pause;
   legacy->update();
@@ -289,8 +289,7 @@ void update_frame() {
     // A new alliance cannot be represented by the original model. Stop this
     // match's AI and discard commands queued before the alliance changed.
     if(legacy)legacy->discard_pending_turns();
-    print_local({u8"플루토 조종 중단: 플루토와 동맹인 플레이어가 생겼습니다.",
-      u8"다음 경기는 플루토를 혼자 한 팀에 배치해 주세요."});
+    print_local({u8"플루토 조종 중단: 플루토와 동맹인 플레이어가 생겼습니다. 다음 경기는 혼자 한 팀으로 두세요."});
     std::fprintf(log_file,"{\"stage\":\"ai_stopped\",\"reason\":\"local_alliance_changed\",\"frame\":%d}\n",frame);
     finish_match();return;
   }
@@ -317,28 +316,21 @@ void update_frame() {
     if(any_game) {
       if(const auto differs=session_rejection(session,mode_multiplayer,mode_challenge,mode_allies)) {
         std::fprintf(log_file,"{\"stage\":\"session_forced\",\"reason\":\"%s\"}\n",differs);std::fflush(log_file);
-        print_local({u8"선택한 모드와 게임 구성이 달라도 플루토를 시작합니다.",u8"달랐던 점: "+session_reason_ko(differs)});
+        print_local({u8"모드와 달라도 시작합니다 (달랐던 점: "+session_reason_ko(differs)+u8")"});
       }
     }
-    if(pluto_noresign)print_local({u8"기권 코드 제거 패치가 적용된 Pluto입니다: 승률이 낮아도 gg를 치지 않고 끝까지 싸웁니다."});
-    if(pluto_resign_env_off)print_local({u8"기권이 꺼져 있습니다: 승률이 낮아도 gg를 치지 않고 끝까지 싸웁니다."});
-    print_local({u8"플루토 팀전 브리지 "+std::string(bridge_version)});
-    if(pause_vk)print_local({u8"직접 조종하려면: "+pause_key_name()+u8" 키로 플루토를 일시정지/재개합니다."});
+    // One short notice instead of a line per setting: the bridge and its hotkey, then what is switched on.
     // Mode notices describe the selected mode, or a game that really has allies / several opponents.
     // With "play anyway" the options are widened for every game, so a plain 1v1 stays quiet.
-    const bool show_ally_notices=allow_allies && (mode_allies || session_has_local_ally(session));
-    const bool show_many_notice=challenge_mode && (mode_challenge || session_participant_count(session)>2);
-    if(show_ally_notices && team_stats==TeamStatsMode::army)print_local({u8"팀 전력 합산(전투 유닛): 플루토가 읽는 전투 유닛 수·킬 수에 아군 것을 더합니다 (실험)."});
-    else if(show_ally_notices && team_stats==TeamStatsMode::kills)print_local({u8"팀 전력 합산(킬 수만): 플루토가 읽는 킬 수에 아군 것을 더합니다 (실험)."});
-    else if(show_ally_notices && team_stats==TeamStatsMode::all)print_local({u8"팀 전력 합산(전부): 플루토가 읽는 모든 유닛·건물 수와 킬 수에 아군 것을 더합니다 (실험)."});
-    if(show_ally_notices && ally_as_own && ally_stasis)print_local({u8"플루토 팀전 개발판: 아군 유닛을 플루토의 병력(행동 불가 상태)으로 인식합니다.",
-      u8"아군에게는 명령이 전달되지 않습니다. 성능은 검증 전입니다."});
-    else if(show_ally_notices && ally_as_own)print_local({u8"플루토 팀전 개발판: 아군 유닛을 플루토의 병력으로 인식합니다.",
-      u8"아군에게는 명령이 전달되지 않습니다. 성능은 검증 전입니다."});
-    else if(show_ally_notices)print_local({u8"플루토 팀전 개발판: 아군 유닛은 플루토에게 보이지 않습니다.",
-      u8"플루토는 아군과 협력하지 못하고 혼자 판단합니다. 성능은 검증 전입니다."});
-    else if(show_many_notice)print_local({u8"플루토 콘텐츠 실험 모드: 1 대 "+std::to_string(session_participant_count(session)-1)+u8" 경기입니다.",
-      u8"1대1 모델을 사용하므로 다인전 전투력과 승률 예측은 검증 전입니다."});
+    StartNotice notice;
+    notice.bridge_version=bridge_version;
+    if(pause_vk)notice.pause_key=pause_key_name();
+    notice.ally_notice=allow_allies && (mode_allies || session_has_local_ally(session));
+    notice.ally_as_own=ally_as_own;notice.ally_stasis=ally_stasis;
+    notice.team_stats=team_stats;
+    notice.never_resigns=pluto_noresign || pluto_resign_env_off;
+    if(challenge_mode && (mode_challenge || session_participant_count(session)>2))notice.opponents=session_participant_count(session)-1;
+    print_local(start_notice_ko(notice));
   }
   if(!snapshot){snapshot=std::make_unique<Snapshot>();snapshot->hide_allies=allow_allies && !ally_as_own;snapshot->ally_as_own=ally_as_own;snapshot->ally_stasis=ally_stasis;snapshot->team_stats=allow_allies?team_stats:TeamStatsMode::off;}
   if(!snapshot->update(last_frame<0))return;

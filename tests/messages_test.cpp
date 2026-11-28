@@ -29,7 +29,7 @@ int main() {
   for(const int ms:{86,89,90,109,122,127,141,300,812}) {
     const auto first="Pluto: this machine can't keep up (inference ~"+std::to_string(ms)+" ms/step, ";
     const auto result=pluto_messages_ko(first);
-    require(result==Lines{u8"플루토: 추론 속도가 부족합니다 (계산당 약 "+std::to_string(ms)+u8"ms)."},
+    require(result==Lines{u8"플루토: 추론이 느립니다 (계산당 약 "+std::to_string(ms)+u8"ms)."},
       "Inference time missing or mistranslated");
     for(const auto frames:{"2.0","2.1","2.2"})
       compare_wrapped(first,std::string("decisions ~")+frames+" frames late) - gameplay may be degraded");
@@ -37,20 +37,26 @@ int main() {
       compare_wrapped(first,"stalling the game ~"+std::to_string(stall)+" ms per decision) - sorry about the pace");
   }
   require(pluto_messages_ko("decisions ~2.1 frames late) - gameplay may be degraded")==
-    Lines{u8"판단이 약 2.1프레임 늦어져 플레이 성능이 떨어질 수 있습니다."},"Lost decimal frames");
+    Lines{u8"판단이 약 2.1프레임 늦어집니다."},"Lost decimal frames");
   require(pluto_messages_ko("stalling the game ~258 ms per decision) - sorry about the pace")==
-    Lines{u8"판단마다 게임이 약 258ms 대기하여 진행이 느려질 수 있습니다."},"Lost stall time");
+    Lines{u8"판단마다 게임이 약 258ms 멈춥니다."},"Lost stall time");
   for(const int delay:{3,5,6}) {
     const auto first="Pluto: action latency is "+std::to_string(delay)+" frames here, trained for 4 (lobby ";
     compare_wrapped(first,"turn rate / latency setting) - playing on, micro will be off");
-    require(pluto_messages_ko(first)==Lines{u8"플루토: 명령 적용 지연 "+std::to_string(delay)+u8"프레임 (학습 기준 4프레임)."},
+    require(pluto_messages_ko(first)==Lines{u8"플루토: 명령 지연 "+std::to_string(delay)+u8"프레임 (학습 기준 4프레임)."},
       "Measured or training latency lost");
   }
   const auto online=pluto_messages_ko("Pluto online (md07x02_cog2026_2578600_int8mv). gl hf!");
-  require(online==Lines{u8"플루토: 준비 완료. 즐거운 경기 되세요!",u8"모델: md07x02_cog2026_2578600_int8mv"},"Model ID changed");
+  require(online==Lines{u8"플루토 준비 완료 / 모델 md07x02_cog2026_2578600_int8mv"},"Model ID changed");
   check_utf8(online);
+  const auto v2=pluto_messages_ko("Pluto online (v2.0 md09b_1331000). gl hf!");
+  require(v2==Lines{u8"플루토 준비 완료 / 모델 v2.0 md09b_1331000"},"v2.0 model ID changed");
   const auto colored=pluto_messages_ko("\x03Pluto online (model). gl hf!");
-  require(colored.size()==2 && colored[0][0]=='\x03' && colored[1][0]=='\x03',"Color control lost");
+  require(colored.size()==1 && colored[0][0]=='\x03',"Color control lost");
+  { // The full latency warning is the measured line plus ONE explanation line, never more.
+    const auto full=pluto_messages_ko("Pluto: action latency is 5 frames here, trained for 4 (lobby turn rate / latency setting) - playing on, micro will be off");
+    require(full.size()==2 && full[0]==u8"플루토: 명령 지연 5프레임 (학습 기준 4프레임)." && full[1].find(u8"방의 턴 레이트")!=std::string::npos,"Latency warning is not two short lines");
+    check_utf8(full); }
   for(const auto text:{"Unknown future message 17ms  ","",u8"이미 한글인 안내", "Pluto: this machine can't keep up (inference ~12 ms/step, new detail"})
     require(pluto_messages_ko(text)==Lines{text},"Unknown text was changed or lost");
   require(pluto_messages_ko("Pluto: quitting in 10 seconds")==Lines{u8"플루토: 10초 후 게임을 종료합니다."},"Shutdown countdown changed");
@@ -77,6 +83,31 @@ int main() {
   for(const auto reason:{"local_allies_not_supported","requires_opponent","offline_requires_computers"})
     check_utf8(session_messages_ko(s,reason,true));
 
+  { // Start-up notice: the bridge and hotkey, then ONE line of settings; never more than two lines.
+    StartNotice n;n.bridge_version="v24";n.pause_key="F9";
+    require(start_notice_ko(n)==Lines{u8"플루토 팀전 브리지 v24 / F9: 일시정지·재개"},"Plain 1v1 stays quiet");
+    n.ally_notice=true;n.never_resigns=true;
+    require(start_notice_ko(n)==Lines{u8"플루토 팀전 브리지 v24 / F9: 일시정지·재개",u8"아군 숨김 / 기권 끔"},"Hidden allies, no resignation");
+    n.ally_as_own=true;n.team_stats=TeamStatsMode::kills;
+    require(start_notice_ko(n)[1]==u8"아군=내 병력 / 합산: 킬 수 / 기권 끔","Allies as own, kills, no resignation");
+    n.ally_stasis=true;n.team_stats=TeamStatsMode::army;
+    require(start_notice_ko(n)[1]==u8"아군=행동 불가 병력 / 합산: 전투 유닛 / 기권 끔","Stasis allies");
+    n.team_stats=TeamStatsMode::all;require(start_notice_ko(n)[1].find(u8"합산: 전부")!=std::string::npos,"Team stats: all");
+    n.ally_stasis=false;n.ally_as_own=false;n.ally_notice=false;n.opponents=3;n.never_resigns=false;n.team_stats=TeamStatsMode::off;
+    require(start_notice_ko(n)[1]==u8"1 대 3 (다인전 성능은 검증 전)","One against many");
+    n.opponents=1;n.pause_key.clear();
+    require(start_notice_ko(n)==Lines{u8"플루토 팀전 브리지 v24"},"No hotkey, nothing else to say");
+    n.opponents=0;n.ally_notice=true;n.team_stats=TeamStatsMode::off;n.ally_as_own=true;
+    require(start_notice_ko(n)==Lines{u8"플루토 팀전 브리지 v24",u8"아군=내 병력"},"No resignation notice when resignation is on");
+    // Whatever the combination, the notice stays within two lines and each line is short enough to read at a glance.
+    for(int mask=0;mask<256;++mask) {
+      StartNotice m;m.bridge_version="v24";if(mask&1)m.pause_key="F9";m.ally_notice=mask&2;m.ally_as_own=mask&4;m.ally_stasis=mask&8;
+      m.never_resigns=mask&16;m.opponents=(mask&32)?3:0;m.team_stats=static_cast<TeamStatsMode>((mask>>6)&3);
+      const auto lines=start_notice_ko(m);
+      require(lines.size()>=1 && lines.size()<=2,"Start-up notice longer than two lines");
+      for(const auto& line:lines)require(line.size()<=100,"A start-up line is too long to read quickly");
+      check_utf8(lines);
+    } }
   require(pluto_overlay_text_ko("F1500 win=0.500")==u8"F1500 승률 75.0%","Win estimate changed");
   require(pluto_overlay_text_ko("F90 win=-0.500")==u8"F90 승률 25.0%","Negative win estimate must be accepted");
   require(pluto_overlay_text_ko("F0 win=n/a")==u8"F0 승률 계산 중","Unavailable win estimate misrepresented");

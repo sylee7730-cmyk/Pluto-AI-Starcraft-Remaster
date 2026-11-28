@@ -7,17 +7,16 @@ namespace {
 using Lines=std::vector<std::string>;
 
 Lines latency_explanation() {
-  return {u8"방의 턴 레이트 / 지연 설정을 확인하세요.",
-    u8"경기는 계속하지만 세밀한 조작이 어긋날 수 있습니다."};
+  return {u8"방의 턴 레이트·지연 설정을 확인하세요. 세밀한 조작이 어긋날 수 있습니다."};
 }
 Lines slow_explanation(const std::string& text) {
   static const std::regex late(R"(^decisions ~([0-9]+\.[0-9]+) frames late\) - gameplay may be degraded$)");
   static const std::regex stall(R"(^stalling the game ~([0-9]+) ms per decision\) - sorry about the pace$)");
   std::smatch match;
   if(std::regex_match(text,match,late))
-    return {u8"판단이 약 "+match[1].str()+u8"프레임 늦어져 플레이 성능이 떨어질 수 있습니다."};
+    return {u8"판단이 약 "+match[1].str()+u8"프레임 늦어집니다."};
   if(std::regex_match(text,match,stall))
-    return {u8"판단마다 게임이 약 "+match[1].str()+u8"ms 대기하여 진행이 느려질 수 있습니다."};
+    return {u8"판단마다 게임이 약 "+match[1].str()+u8"ms 멈춥니다."};
   return {};
 }
 Lines translate(const std::string& text) {
@@ -28,9 +27,9 @@ Lines translate(const std::string& text) {
   static const std::regex slow(R"(^Pluto: this machine can't keep up \(inference ~([0-9]+) ms/step, *(.*)$)");
   std::smatch match;
   if(std::regex_match(text,match,online))
-    return {u8"플루토: 준비 완료. 즐거운 경기 되세요!",u8"모델: "+match[1].str()};
+    return {u8"플루토 준비 완료 / 모델 "+match[1].str()};
   if(std::regex_match(text,match,latency)) {
-    Lines lines{u8"플루토: 명령 적용 지연 "+match[1].str()+u8"프레임 (학습 기준 "+match[2].str()+u8"프레임)."};
+    Lines lines{u8"플루토: 명령 지연 "+match[1].str()+u8"프레임 (학습 기준 "+match[2].str()+u8"프레임)."};
     if(match[3].matched) {
       const auto more=latency_explanation();lines.insert(lines.end(),more.begin(),more.end());
     }
@@ -40,7 +39,7 @@ Lines translate(const std::string& text) {
   if(std::regex_match(text,match,slow)) {
     auto more=slow_explanation(match[2].str());
     if(match[2].length()==0 || !more.empty()) {
-      Lines lines{u8"플루토: 추론 속도가 부족합니다 (계산당 약 "+match[1].str()+u8"ms)."};
+      Lines lines{u8"플루토: 추론이 느립니다 (계산당 약 "+match[1].str()+u8"ms)."};
       lines.insert(lines.end(),more.begin(),more.end());return lines;
     }
   }
@@ -75,6 +74,26 @@ std::vector<std::string> pluto_messages_ko(std::string_view text) {
   auto lines=translate(body);
   if(lines.empty())return {std::string(text)};
   for(auto& line:lines)line.insert(0,prefix);
+  return lines;
+}
+
+std::vector<std::string> start_notice_ko(const StartNotice& notice) {
+  std::string first=u8"플루토 팀전 브리지 "+notice.bridge_version;
+  if(!notice.pause_key.empty())first+=u8" / "+notice.pause_key+u8": 일시정지·재개";
+  std::vector<std::string> parts;
+  if(notice.ally_notice) {
+    parts.push_back(notice.ally_as_own?(notice.ally_stasis?u8"아군=행동 불가 병력":u8"아군=내 병력"):u8"아군 숨김");
+    if(notice.team_stats==TeamStatsMode::army)parts.push_back(u8"합산: 전투 유닛");
+    else if(notice.team_stats==TeamStatsMode::kills)parts.push_back(u8"합산: 킬 수");
+    else if(notice.team_stats==TeamStatsMode::all)parts.push_back(u8"합산: 전부");
+  } else if(notice.opponents>1)parts.push_back(u8"1 대 "+std::to_string(notice.opponents)+u8" (다인전 성능은 검증 전)");
+  if(notice.never_resigns)parts.push_back(u8"기권 끔");
+  std::vector<std::string> lines{first};
+  if(!parts.empty()) {
+    std::string second;
+    for(const auto& part:parts)second+=(second.empty()?"":" / ")+part;
+    lines.push_back(second);
+  }
   return lines;
 }
 
