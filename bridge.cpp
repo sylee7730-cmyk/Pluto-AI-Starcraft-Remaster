@@ -1,0 +1,423 @@
+#include <atomic>
+#include <chrono>
+#include <Windows.h>
+#include <MinHook.h>
+#include <BWAPI.h>
+#include <BWAPI/Client/GameImpl.h>
+#include "scr_profile_13515_x86.h"
+#include "scr_layout.h"
+#include "snapshot.h"
+#include "legacy_view.h"
+#include "file_hash.h"
+#include "overlay.h"
+#include "session.h"
+#include "session_reader.h"
+#include "messages.h"
+#include <cstdio>
+#include <share.h>
+#include <intrin.h>
+#include <filesystem>
+#include <memory>
+#include <exception>
+#include <stdexcept>
+
+namespace {
+HMODULE bridge_module;
+FILE* log_file;
+DWORD (WINAPI* original_tick)();
+std::unique_ptr<Snapshot> snapshot;
+std::unique_ptr<LegacyView> legacy;
+std::unique_ptr<BWAPI::GameImpl> api_game;
+HMODULE bot_module;
+BWAPI::AIModule* bot;
+wchar_t bot_path[32768]{};
+int last_frame=-1;
+bool failed=false;
+bool match_ended=false;
+bool speed_changed=false;
+bool unsupported_session_reported=false;
+bool allow_multiplayer=false;
+bool challenge_mode=false;
+bool allow_allies=false;
+bool ally_as_own=false;          // Allied play: show allies as Pluto's own forces (default) instead of hiding them.
+bool ally_stasis=false;          // With ally_as_own: present allied units as held in stasis.
+TeamStatsMode team_stats=TeamStatsMode::off;  // Allied play: Pluto's statistics include (part of) its allies'.
+// Win-graph diagnostics: how often Pluto handed shapes to the bridge in this match.
+unsigned graph_frames=0,graph_shapes=0;
+// Shown in bridge.log ("version") and at the start of every match, so it is clear which build runs.
+constexpr char bridge_version[]="v24";
+bool pluto_noresign=false;        // The loaded pluto.dll carries the no-resign patch (never sends gg/leave).
+bool pluto_resign_env_off=false;  // v2.0 and later: BWRL_RESIGN_THRESHOLD=off, so Pluto never sends gg/leave.
+// Manual control: a hotkey toggles whether Pluto's commands reach the game. Pluto controls the
+// same player the human does and issues orders every 6 frames, so manual orders are otherwise
+// overwritten within a fraction of a second. RegisterHotKey runs on its own thread; the game
+// thread notices the press count change and acts on it.
+UINT pause_vk=VK_F9;  // bridge.ini pause_key=<virtual-key code>; 0 disables the hotkey.
+std::atomic<unsigned> pause_presses{0};
+std::atomic<bool> pause_hotkey_failed{false};
+unsigned pause_seen=0;
+bool manual_pause=false,pause_thread_started=false;
+bool any_game=false;  // bridge.ini any_game=1: play whatever game starts, regardless of the selected mode.
+bool mode_multiplayer=false,mode_challenge=false,mode_allies=false;  // The mode as selected, before any_game widens it.
+// Frame timing, logged every 240 frames while a match runs: gap = time between two game frames as
+// the bridge sees them, bot = time spent inside Pluto's onFrame. Separates a slow game from slow
+// command execution, and shows whether pausing Pluto changes either.
+struct FrameStats {
+  std::chrono::steady_clock::time_point last{};bool have_last=false;
+  double gap_sum=0,gap_max=0,bot_sum=0,bot_max=0;unsigned count=0;
+};
+FrameStats frame_stats;
+bool latency_reported=false;
+// Online, Pluto's commands are sent the moment it issues them. The one-frame hold is calibrated for offline play
+// (see LegacyView::drain); online the room's own delay is added on top, which pushes the delay Pluto measures from
+// its trained 4 frames to 5. bridge.ini latency_hold_online=1 restores the hold.
+bool latency_hold_online=false;
+// Decided when a session is accepted, applied once load_bot() has created the LegacyView: the view
+// does not exist yet at that point on the first match, so it must not be touched there.
+bool match_hold_one_frame=true;  // Once per match: the lobby's turn rate and user delay, shown on screen and logged.
+// Name shown to the player for the pause hotkey.
+std::string pause_key_name() {
+  if(pause_vk>=VK_F1 && pause_vk<=VK_F12)return "F"+std::to_string(pause_vk-VK_F1+1);
+  if(pause_vk==VK_SCROLL)return "Scroll Lock";
+  return u8"설정한 단축키";
+}
+DWORD WINAPI pause_hotkey_thread(LPVOID) {
+  if(!RegisterHotKey(nullptr,1,MOD_NOREPEAT,pause_vk)){pause_hotkey_failed=true;return 1;}
+  MSG message;
+  while(GetMessageW(&message,nullptr,0,0)>0)if(message.message==WM_HOTKEY && message.wParam==1)++pause_presses;
+  UnregisterHotKey(nullptr,1);return 0;
+}
+unsigned submitted_packets=0;
+DWORD game_thread=0;
+int speed_ms=0;
+std::array<uint32_t,7> saved_speed{},saved_alt_speed{};
+thread_local bool in_callback=false;
+
+void print_local(const std::vector<std::string>& lines) {
+  // SCR consumes UTF-8 here. Display only on this client, without network chat.
+  for(const auto& line:lines)
+    reinterpret_cast<void (__cdecl*)(const char*,uint32_t,uint32_t)>(scr::print_text())(line.c_str(),16,0);
+}
+
+void set_speed(int value) {
+  if(value<0 || scr::is_multiplayer())return;
+  if(!speed_changed) {
+    std::memcpy(saved_speed.data(),reinterpret_cast<void*>(scr::addr(0xfc4d7c)),28);
+    std::memcpy(saved_alt_speed.data(),reinterpret_cast<void*>(scr::addr(0xfc4dac)),28);
+    speed_changed=true;
+  }
+  for(unsigned n=0;n<7;++n) {
+    *reinterpret_cast<uint32_t*>(scr::addr(0xfc4d7c)+n*4)=static_cast<uint32_t>(value);
+    *reinterpret_cast<uint32_t*>(scr::addr(0xfc4dac)+n*4)=static_cast<uint32_t>(value)*3;
+  }
+}
+void restore_speed() {
+  if(!speed_changed)return;
+  std::memcpy(reinterpret_cast<void*>(scr::addr(0xfc4d7c)),saved_speed.data(),28);
+  std::memcpy(reinterpret_cast<void*>(scr::addr(0xfc4dac)),saved_alt_speed.data(),28);
+  speed_changed=false;
+}
+void finish_match() {
+  if(last_frame<0 || match_ended)return;
+  match_ended=true;
+  std::fprintf(log_file,"{\"graph_diag\":true,\"stage\":\"match_end\",\"frames_with_shapes\":%u,\"shapes\":%u,\"overlay\":\"%s\"}\n",
+    graph_frames,graph_shapes,overlay_status().c_str());
+  graph_frames=graph_shapes=0;
+  const bool won=scr::game() && scr::read<uint8_t>(scr::game()+58896+snapshot->data->self)==3;
+  if(bot)bot->onEnd(won);
+  clear_overlay();
+  restore_speed();
+  std::fprintf(log_file,"{\"stage\":\"match_end\",\"frame\":%d,\"winner\":%s,\"packets_submitted\":%u}\n",last_frame,won?"true":"false",submitted_packets);
+  std::fflush(log_file);
+}
+void load_bot() {
+  if(!bot_path[0])return;
+  BWAPI::BWAPIClient.data=snapshot->data.get();
+  api_game=std::make_unique<BWAPI::GameImpl>(snapshot->data.get());
+  BWAPI::BroodwarPtr=api_game.get();
+  api_game->onMatchStart();
+  if(!bot_module) {
+    const auto bot_hash=file_sha256(bot_path);
+    const auto* known_dll=find_pluto_dll(bot_hash);
+    if(!known_dll)throw std::runtime_error("Unsupported Pluto DLL SHA-256; supported releases: cog2026-2578600, v2.0");
+    pluto_noresign=known_dll->no_resign_patch;
+    // v2.0 and later turn resignation off through an environment variable instead of a binary patch.
+    char resign_setting[32]={};
+    const DWORD resign_length=GetEnvironmentVariableA("BWRL_RESIGN_THRESHOLD",resign_setting,sizeof(resign_setting));
+    pluto_resign_env_off=known_dll->honors_resign_env && resign_length>0 && resign_length<sizeof(resign_setting) && std::string(resign_setting)=="off";
+    std::fprintf(log_file,"{\"stage\":\"pluto_dll\",\"release\":\"%s\",\"variant\":\"%s\",\"resign_threshold_env\":\"%s\"}\n",
+      known_dll->release,pluto_noresign?"no_resign_patch":"original",known_dll->honors_resign_env?(resign_length>0&&resign_length<sizeof(resign_setting)?resign_setting:"default"):"unsupported");
+    bot_module=LoadLibraryExW(bot_path,nullptr,LOAD_WITH_ALTERED_SEARCH_PATH);
+    if(!bot_module)throw std::runtime_error("Cannot load configured Pluto DLL");
+    // Which inference timing this game runs with: "block" waits for each decision (Pluto's default, as offline),
+    // "straddle" lets a decision slip to a later frame once the budget is spent (-Straddle). Logged so a slow-feeling
+    // game can be told apart from a slow inference.
+    {
+      char straddle_setting[8]={},budget_setting[16]={};
+      const DWORD straddle_length=GetEnvironmentVariableA("BWRL_STRADDLE",straddle_setting,sizeof(straddle_setting));
+      const DWORD budget_length=GetEnvironmentVariableA("BWRL_FRAME_BUDGET_MS",budget_setting,sizeof(budget_setting));
+      const bool straddling=straddle_length>0 && straddle_length<sizeof(straddle_setting) && std::string(straddle_setting)=="1";
+      std::fprintf(log_file,"{\"stage\":\"pluto_timing\",\"mode\":\"%s\",\"frame_budget_ms\":\"%s\"}\n",
+        straddling?"straddle":"block",budget_length>0&&budget_length<sizeof(budget_setting)?budget_setting:"default");
+    }
+    legacy=std::make_unique<LegacyView>();legacy->hide_allies=allow_allies && !ally_as_own;legacy->ally_as_own=ally_as_own;legacy->ally_stasis=ally_stasis;legacy->team_stats=allow_allies?team_stats:TeamStatsMode::off;legacy->update();legacy->bind(bot_module);
+    // The hash picked the release; the bytes of the DLL must agree with the binding table that matched.
+    if(std::string(legacy->bound_release())!=known_dll->release)throw std::runtime_error("Pluto binding table does not belong to this DLL release");
+    std::fprintf(log_file,"{\"stage\":\"pluto_bound\",\"release\":\"%s\"}\n",legacy->bound_release());
+  }else{legacy->reset();legacy->update();}
+  legacy->hold_one_frame=match_hold_one_frame;
+  const auto init=reinterpret_cast<void (__cdecl*)(BWAPI::Game*)>(GetProcAddress(bot_module,"gameInit"));
+  const auto create=reinterpret_cast<BWAPI::AIModule* (__cdecl*)()>(GetProcAddress(bot_module,"newAIModule"));
+  if(!init || !create)throw std::runtime_error("Missing BWAPI exports");
+  if(pause_vk && !pause_thread_started) {
+    if(auto thread=CreateThread(nullptr,0,pause_hotkey_thread,nullptr,0,nullptr)){pause_thread_started=true;CloseHandle(thread);}
+  }
+  init(api_game.get());bot=create();
+  if(!bot)throw std::runtime_error("Pluto returned null");
+  std::fprintf(log_file,"{\"stage\":\"bot_on_start_begin\"}\n");std::fflush(log_file);
+  legacy->begin_frame(log_file,0);bot->onStart();
+  set_speed(speed_ms);
+  std::fprintf(log_file,"{\"stage\":\"bot_on_start_complete\"}\n");std::fflush(log_file);
+}
+void run_bot(bool first) {
+  if(!bot)return;
+  auto& d=*snapshot->data;
+  if(pause_hotkey_failed.exchange(false))
+    print_local({u8"일시정지 단축키를 등록하지 못했습니다 (다른 프로그램이 같은 키를 쓰는 중일 수 있습니다)."});
+  if(const unsigned presses=pause_presses.load();presses!=pause_seen) {
+    if((presses-pause_seen)%2==1)manual_pause=!manual_pause;  // Two quick presses cancel out.
+    pause_seen=presses;
+    std::fprintf(log_file,"{\"stage\":\"manual_pause\",\"on\":%s,\"frame\":%d}\n",manual_pause?"true":"false",d.frameCount);
+    const std::string key=pause_key_name();
+    if(manual_pause)print_local({u8"플루토 일시정지: 직접 조종하세요. "+key+u8" 키로 다시 맡깁니다."});
+    else print_local({u8"플루토 재개: 다시 플루토가 조종합니다."});
+  }
+  if(!latency_reported && latency_info.valid) {
+    latency_reported=true;
+    std::fprintf(log_file,"{\"stage\":\"latency\",\"turn_rate\":%u,\"user_delay\":%u,\"latency_frames\":%d,\"frame\":%d}\n",
+      latency_info.turn_rate,latency_info.user_delay,latency_info.frames,d.frameCount);
+    print_local({u8"방 설정: 턴 레이트 "+std::to_string(latency_info.turn_rate)+u8", 지연 "+std::to_string(latency_info.user_delay)+
+      u8" (추정 "+std::to_string(latency_info.frames)+u8"프레임, 학습 기준 4프레임)"});
+  }
+  legacy->hold_commands=manual_pause;
+  legacy->update();
+  legacy->begin_frame(log_file,d.frameCount);
+  if(!first)api_game->onMatchFrame();
+  if(!first)for(const auto& e:api_game->getEvents()) {
+    switch(e.getType()) {
+      case BWAPI::EventType::UnitDiscover:bot->onUnitDiscover(e.getUnit());break;
+      case BWAPI::EventType::UnitEvade:bot->onUnitEvade(e.getUnit());break;
+      case BWAPI::EventType::UnitShow:bot->onUnitShow(e.getUnit());break;
+      case BWAPI::EventType::UnitHide:bot->onUnitHide(e.getUnit());break;
+      case BWAPI::EventType::UnitCreate:bot->onUnitCreate(e.getUnit());break;
+      case BWAPI::EventType::UnitDestroy:bot->onUnitDestroy(e.getUnit());break;
+      case BWAPI::EventType::UnitMorph:bot->onUnitMorph(e.getUnit());break;
+      case BWAPI::EventType::UnitRenegade:bot->onUnitRenegade(e.getUnit());break;
+      case BWAPI::EventType::UnitComplete:bot->onUnitComplete(e.getUnit());break;
+      default:break;
+    }
+  }
+  const auto bot_started=std::chrono::steady_clock::now();
+  bot->onFrame();
+  {
+    const auto bot_finished=std::chrono::steady_clock::now();
+    using Millis=std::chrono::duration<double,std::milli>;
+    const double bot_ms=Millis(bot_finished-bot_started).count();
+    frame_stats.bot_sum+=bot_ms;frame_stats.bot_max=std::max(frame_stats.bot_max,bot_ms);
+    if(frame_stats.have_last) {
+      const double gap_ms=Millis(bot_started-frame_stats.last).count();
+      frame_stats.gap_sum+=gap_ms;frame_stats.gap_max=std::max(frame_stats.gap_max,gap_ms);
+    }
+    frame_stats.last=bot_started;frame_stats.have_last=true;
+    if(++frame_stats.count>=240) {
+      std::fprintf(log_file,"{\"stage\":\"frame_stats\",\"frame\":%d,\"paused\":%s,\"gap_avg_ms\":%.1f,\"gap_max_ms\":%.1f,\"bot_avg_ms\":%.1f,\"bot_max_ms\":%.1f}\n",
+        d.frameCount,manual_pause?"true":"false",frame_stats.gap_sum/frame_stats.count,frame_stats.gap_max,
+        frame_stats.bot_sum/frame_stats.count,frame_stats.bot_max);
+      std::fflush(log_file);
+      frame_stats=FrameStats{};
+    }
+  }
+  submitted_packets+=legacy->drain(log_file,d.frameCount);
+  for(int i=0;i<d.commandCount;++i) {
+    auto& c=d.commands[i];
+    if((c.type==BWAPIC::CommandType::Printf || c.type==BWAPIC::CommandType::SendText) && c.value1>=0 && c.value1<d.stringCount) {
+      std::fprintf(log_file,"bot_text: %s\n",d.strings[c.value1]);
+      print_local(pluto_messages_ko(d.strings[c.value1]));
+    }
+    else std::fprintf(log_file,"{\"game_command\":%d,\"v1\":%d,\"v2\":%d}\n",c.type,c.value1,c.value2);
+    if(c.type==BWAPIC::CommandType::EnableFlag && c.value1>=0 && c.value1<BWAPI::Flag::Max)d.flags[c.value1]=true;
+    // The launcher's explicit speed policy takes priority over Pluto's onStart
+    // request to uncap. A negative setting leaves the game's own speed intact.
+    if(c.type==BWAPIC::CommandType::SetLocalSpeed)set_speed(speed_ms);
+    if(c.type==BWAPIC::CommandType::LeaveGame) {
+      // Multiplayer departure must use the game's normal loop teardown. Do not
+      // change simulation victory state locally, which peers would not observe.
+      if(!scr::is_multiplayer())*reinterpret_cast<uint8_t*>(scr::game()+58896+d.self)=1;
+      *reinterpret_cast<uint8_t*>(scr::addr(0x121758d))=0;
+      finish_match();
+    }
+  }
+  for(int i=0;i<d.unitCommandCount;++i) {
+    auto& c=d.unitCommands[i];
+    std::fprintf(log_file,"{\"decision_frame\":%d,\"command\":%d,\"unit\":%d,\"target\":%d,\"x\":%d,\"y\":%d,\"extra\":%d,\"executed\":false}\n",d.frameCount,c.type.getID(),c.unitIndex,c.targetIndex,c.x,c.y,c.extra);
+  }
+  if(d.shapeCount>0){++graph_frames;graph_shapes+=static_cast<unsigned>(d.shapeCount);}
+  if(d.frameCount>0 && d.frameCount%2400==0)
+    std::fprintf(log_file,"{\"graph_diag\":true,\"frame\":%d,\"frames_with_shapes\":%u,\"shapes\":%u,\"overlay\":\"%s\",\"chart\":\"%s\"}\n",
+      d.frameCount,graph_frames,graph_shapes,overlay_status().c_str(),overlay_chart_summary().c_str());
+  update_overlay(d);
+  d.commandCount=d.unitCommandCount=d.shapeCount=d.stringCount=0;
+  std::fflush(log_file);
+}
+
+void update_frame() {
+  if((scr::is_multiplayer() && !allow_multiplayer) || scr::is_replay())return;
+  const auto g=scr::game();
+  if(!g || scr::local_player_id()>=8)return;
+  const auto frame=static_cast<int>(scr::read<uint32_t>(g+332));
+  if(frame<last_frame || (match_ended && frame==0)) {
+    finish_match();
+    if(api_game)api_game->onMatchEnd();
+    BWAPI::BroodwarPtr=nullptr;BWAPI::BWAPIClient.data=nullptr;
+    api_game.reset();snapshot.reset();bot=nullptr;
+    last_frame=-1;match_ended=false;submitted_packets=0;manual_pause=false;latency_reported=false;frame_stats=FrameStats{};
+  }
+  if(match_ended)return;
+  if(frame==last_frame)return;
+  const auto session=read_session(g);
+  if(last_frame>=0 && !allow_allies && session_has_local_ally(session)) {
+    // A new alliance cannot be represented by the original model. Stop this
+    // match's AI and discard commands queued before the alliance changed.
+    if(legacy)legacy->discard_pending_turns();
+    print_local({u8"플루토 조종 중단: 플루토와 동맹인 플레이어가 생겼습니다. 다음 경기는 혼자 한 팀으로 두세요."});
+    std::fprintf(log_file,"{\"stage\":\"ai_stopped\",\"reason\":\"local_alliance_changed\",\"frame\":%d}\n",frame);
+    finish_match();return;
+  }
+  if(last_frame<0) {
+    if(const auto reason=session_rejection(session,allow_multiplayer,challenge_mode,allow_allies,any_game)) {
+      if(!unsupported_session_reported) {
+        std::fprintf(log_file,"{\"stage\":\"session_skipped\",\"reason\":\"%s\",\"game_type\":%u,\"game_type_name\":\"%s\",\"self\":%u,\"multiplayer\":%s,\"multiplayer_enabled\":%s,\"player_types\":[",
+          reason,session.game_type,session_game_type(session.game_type),session.self,
+          session.multiplayer?"true":"false",allow_multiplayer?"true":"false");
+        for(unsigned i=0;i<8;++i)std::fprintf(log_file,"%s%u",i?",":"",session.players[i]);
+        std::fprintf(log_file,"]}\n");
+        std::fflush(log_file);unsupported_session_reported=true;
+        print_local(session_messages_ko(session,reason,challenge_mode));
+      }
+      return;
+    }
+    unsupported_session_reported=false;
+    std::fprintf(log_file,"{\"stage\":\"session_accepted\",\"multiplayer\":%s,\"self\":%u,\"game_type\":%u,\"participants\":%u,\"challenge\":%s}\n",
+      session.multiplayer?"true":"false",session.self,session.game_type,session_participant_count(session),challenge_mode?"true":"false");
+    // The one-frame hold stays offline (calibrated there); online it is dropped unless bridge.ini asks for it.
+    match_hold_one_frame=!session.multiplayer || latency_hold_online;
+    std::fprintf(log_file,"{\"stage\":\"command_hold\",\"online\":%s,\"hold_one_frame\":%s}\n",
+      session.multiplayer?"true":"false",match_hold_one_frame?"true":"false");
+    if(any_game) {
+      if(const auto differs=session_rejection(session,mode_multiplayer,mode_challenge,mode_allies)) {
+        std::fprintf(log_file,"{\"stage\":\"session_forced\",\"reason\":\"%s\"}\n",differs);std::fflush(log_file);
+        print_local({u8"모드와 달라도 시작합니다 (달랐던 점: "+session_reason_ko(differs)+u8")"});
+      }
+    }
+    // One short notice instead of a line per setting: the bridge and its hotkey, then what is switched on.
+    // Mode notices describe the selected mode, or a game that really has allies / several opponents.
+    // With "play anyway" the options are widened for every game, so a plain 1v1 stays quiet.
+    StartNotice notice;
+    notice.bridge_version=bridge_version;
+    if(pause_vk)notice.pause_key=pause_key_name();
+    notice.ally_notice=allow_allies && (mode_allies || session_has_local_ally(session));
+    notice.ally_as_own=ally_as_own;notice.ally_stasis=ally_stasis;
+    notice.team_stats=team_stats;
+    notice.never_resigns=pluto_noresign || pluto_resign_env_off;
+    if(challenge_mode && (mode_challenge || session_participant_count(session)>2))notice.opponents=session_participant_count(session)-1;
+    print_local(start_notice_ko(notice));
+  }
+  if(!snapshot){snapshot=std::make_unique<Snapshot>();snapshot->hide_allies=allow_allies && !ally_as_own;snapshot->ally_as_own=ally_as_own;snapshot->ally_stasis=ally_stasis;snapshot->team_stats=allow_allies?team_stats:TeamStatsMode::off;}
+  if(!snapshot->update(last_frame<0))return;
+  if(last_frame<0)load_bot();
+  run_bot(last_frame<0);
+  auto& d=*snapshot->data;
+  if(frame<3 || frame%24==0) {
+    std::fprintf(log_file,"{\"frame\":%d,\"delta\":%d,\"map_width\":%d,\"map_height\":%d,\"self\":%d,\"race\":%d,\"minerals\":%d,\"initial_units\":%d,\"events\":%d,\"packets_submitted\":%u}\n",frame,frame-last_frame,d.mapWidth,d.mapHeight,d.self,d.players[d.self].race,d.players[d.self].minerals,d.initialUnitCount,d.eventCount,submitted_packets);
+    std::fflush(log_file);
+  }
+  last_frame=frame;
+}
+void guarded_frame_cpp(bool frame) {
+  try {
+    if(last_frame>=0 && !scr::read<uint8_t>(scr::addr(0x121758d)))finish_match();
+    if(frame)update_frame();
+  }
+  catch(const std::exception& e){failed=true;restore_speed();clear_overlay();std::fprintf(log_file,"C++ failure: %s\n",e.what());std::fflush(log_file);}
+}
+LONG diagnose(EXCEPTION_POINTERS* p) {
+  failed=true;
+  restore_speed();
+  std::fprintf(log_file,"{\"failure\":\"bridge_exception\",\"code\":%lu,\"address\":\"%p\",\"pluto_rva\":%lu,\"access\":%lu,\"target\":\"%08lx\"}\n",p->ExceptionRecord->ExceptionCode,p->ExceptionRecord->ExceptionAddress,p->ContextRecord->Eip-reinterpret_cast<DWORD>(bot_module),p->ExceptionRecord->ExceptionInformation[0],p->ExceptionRecord->ExceptionInformation[1]);
+  std::fflush(log_file);return EXCEPTION_EXECUTE_HANDLER;
+}
+void guarded_frame(bool frame) {
+  __try {guarded_frame_cpp(frame);}
+  __except(diagnose(GetExceptionInformation())){}
+}
+DWORD WINAPI tick_hook() {
+  const auto caller=reinterpret_cast<uintptr_t>(_ReturnAddress());
+  // Verified call sites in step_game_logic: before its first frame and after each
+  // completed simulation frame. Restrict interception to those two callers.
+  const bool frame=caller==scr::addr(0x76e02f) || caller==scr::addr(0x77d112);
+  if(!failed && !in_callback && (frame || (game_thread && game_thread==GetCurrentThreadId()))) {
+    if(frame)game_thread=GetCurrentThreadId();
+    in_callback=true;guarded_frame(frame);in_callback=false;
+  }
+  return original_tick();
+}
+DWORD WINAPI initialize(void*) {
+  wchar_t own_path[32768]{};
+  GetModuleFileNameW(bridge_module,own_path,32768);
+  const auto directory=std::filesystem::path(own_path).parent_path();
+  GetPrivateProfileStringW(L"pluto",L"module",L"",bot_path,32768,(directory/L"bridge.ini").c_str());
+  speed_ms=GetPrivateProfileIntW(L"pluto",L"speed_ms",0,(directory/L"bridge.ini").c_str());
+  allow_multiplayer=GetPrivateProfileIntW(L"pluto",L"multiplayer",0,(directory/L"bridge.ini").c_str())==1;
+  challenge_mode=GetPrivateProfileIntW(L"pluto",L"challenge",0,(directory/L"bridge.ini").c_str())==1;
+  // Allied play builds on the 1-vs-many admission rules, so it requires challenge mode.
+  allow_allies=challenge_mode && GetPrivateProfileIntW(L"pluto",L"allies",0,(directory/L"bridge.ini").c_str())==1;
+  // Play anyway: the selected mode is only a default. Keep it for the "differs from your mode" notice,
+  // then accept online games, many-vs-many and allies whatever the mode was.
+  mode_multiplayer=allow_multiplayer;mode_challenge=challenge_mode;mode_allies=allow_allies;
+  any_game=GetPrivateProfileIntW(L"pluto",L"any_game",0,(directory/L"bridge.ini").c_str())==1;
+  if(any_game)allow_multiplayer=challenge_mode=allow_allies=true;
+  // ally_view: own (default) | stasis | hide
+  wchar_t ally_view[32]{};
+  GetPrivateProfileStringW(L"pluto",L"ally_view",L"own",ally_view,32,(directory/L"bridge.ini").c_str());
+  ally_as_own=allow_allies && std::wcscmp(ally_view,L"hide")!=0;
+  ally_stasis=ally_as_own && std::wcscmp(ally_view,L"stasis")==0;
+  wchar_t team_stats_text[32]{};
+  GetPrivateProfileStringW(L"pluto",L"team_stats",L"off",team_stats_text,32,(directory/L"bridge.ini").c_str());
+  team_stats=allow_allies?parse_team_stats_mode(team_stats_text):TeamStatsMode::off;
+  pause_vk=GetPrivateProfileIntW(L"pluto",L"pause_key",VK_F9,(directory/L"bridge.ini").c_str());
+  if(pause_vk>255)pause_vk=0;
+  latency_hold_online=GetPrivateProfileIntW(L"pluto",L"latency_hold_online",0,(directory/L"bridge.ini").c_str())==1;
+  if(speed_ms>1000)speed_ms=1000;
+  log_file=_wfsopen((directory/"bridge.log").c_str(),L"w",_SH_DENYNO);
+  if(!log_file)return 1;
+  std::fprintf(log_file,"{\"stage\":\"initializing\",\"version\":\"%s\",\"pid\":%lu,\"mode\":\"%s\",\"challenge\":%s,\"allies\":%s,\"ally_view\":\"%s\",\"team_stats\":\"%s\",\"any_game\":%s}\n",bridge_version,GetCurrentProcessId(),
+    allow_allies?"allies_experimental":(challenge_mode?"challenge_experimental":(allow_multiplayer?"multiplayer_experimental":"offline_pluto")),
+    challenge_mode?"true":"false",allow_allies?"true":"false",!allow_allies?"n/a":(!ally_as_own?"hide":(ally_stasis?"stasis":"own")),team_stats_mode_name(team_stats),any_game?"true":"false");std::fflush(log_file);
+  try {
+    wchar_t executable[32768]{};GetModuleFileNameW(nullptr,executable,32768);
+    if(file_sha256(executable)!=scr_sha256)throw std::runtime_error("Unsupported StarCraft executable SHA-256");
+  }catch(const std::exception& e){std::fprintf(log_file,"Initialization rejected: %s\n",e.what());std::fflush(log_file);return 2;}
+  const auto target=scr::read<uintptr_t>(scr::addr(0xdd01c4));
+  const auto expected=reinterpret_cast<uintptr_t>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"),"GetTickCount"));
+  std::fprintf(log_file,"{\"timing_import\":\"%p\",\"winapi\":\"%p\"}\n",reinterpret_cast<void*>(target),reinterpret_cast<void*>(expected));
+  auto result=MH_Initialize();
+  if(result==MH_OK)result=MH_CreateHook(reinterpret_cast<void*>(expected),&tick_hook,reinterpret_cast<void**>(&original_tick));
+  if(result==MH_OK)result=MH_EnableHook(reinterpret_cast<void*>(expected));
+  std::fprintf(log_file,"{\"stage\":\"hook_install\",\"result\":\"%s\"}\n",MH_StatusToString(result));std::fflush(log_file);
+  return result==MH_OK?0:3;
+}
+}
+BOOL WINAPI DllMain(HINSTANCE module,DWORD reason,LPVOID) {
+  if(reason==DLL_PROCESS_ATTACH){bridge_module=module;DisableThreadLibraryCalls(module);HANDLE thread=CreateThread(nullptr,0,initialize,nullptr,0,nullptr);if(!thread)return FALSE;CloseHandle(thread);}
+  return TRUE;
+}
